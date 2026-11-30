@@ -1979,6 +1979,71 @@ assert(math.abs(P.Rotation - 90) < 1e-4 and math.abs(D.DragRotation - 90) < 1e-4
     );
 }
 
+/// A UIDragDetector reports the pointer in its ScreenGui's space (measured, Studio 0.748, a playing client with Roblox's
+/// top bar, presses sent with UserInputService:CreateVirtualInput): a button at offset (300, 200) pressed at its centre and dragged by (30, 20) reads, in a
+/// ScreenGui that keeps the bar's inset, DragStart (360, 260) as its InputObject.Position, DragContinue and DragEnd (390,
+/// 280), AbsolutePosition (300, 200); in one that ignores it, pressed at screen (360, 202): DragStart (360, 202), DragContinue
+/// and DragEnd (390, 222), its InputObject.Position (360, 144), AbsolutePosition (300, 142). A finger reads the same.
+#[test]
+fn drag_detector_points_are_in_their_screen_guis_space() {
+    for device in [None, Some(r_engine::client_profile::DeviceKind::Touch)] {
+        let mut options = crate::engine::options();
+        options.profile.device.viewport = Some((800.0, 600.0));
+        options.profile.device.kind = device;
+        options.profile.device.topbar_inset = Some(58.0);
+        options.mode = "play".into();
+        let engine = crate::engine::new_engine(options).expect("engine");
+        let lua = Lua::new();
+        engine_lua::start(&lua, &engine).expect("start");
+        engine.state.borrow_mut().sched.set_main_thread(&lua.current_thread());
+        run(
+            &lua,
+            &engine,
+            r##"
+local Log = {}
+local function Make(Ignore)
+	local Root = Instance.new("ScreenGui")
+	Root.IgnoreGuiInset = Ignore
+	local B = Instance.new("TextButton")
+	B.Position = UDim2.fromOffset(300, 200)
+	B.Size = UDim2.fromOffset(120, 120)
+	B.Parent = Root
+	local D = Instance.new("UIDragDetector")
+	D.ResponseStyle = Enum.UIDragDetectorResponseStyle.CustomOffset
+	D.Parent = B
+	D.DragStart:Connect(function(At) table.insert(Log, `DragStart {At.X},{At.Y}`) end)
+	D.DragContinue:Connect(function(At) table.insert(Log, `DragContinue {At.X},{At.Y}`) end)
+	D.DragEnd:Connect(function(At) table.insert(Log, `DragEnd {At.X},{At.Y}`) end)
+	B.InputBegan:Connect(function(Input) table.insert(Log, `InputBegan {Input.Position.X},{Input.Position.Y}`) end)
+	Root.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+	UpdateAll()
+	return Root, B
+end
+local function Drag(From, To)
+	Dispatch({ type = "down", x = From[1], y = From[2], button = 1 })
+	Flush()
+	Dispatch({ type = "move", x = To[1], y = To[2] })
+	StepDisplay(1 / 60)
+	Flush()
+	UpdateAll()
+	Dispatch({ type = "up", x = To[1], y = To[2], button = 1 })
+	Flush()
+end
+local Kept, KeptButton = Make(false)
+Drag({ 360, 318 }, { 390, 338 })
+table.insert(Log, `AbsolutePosition {KeptButton.AbsolutePosition.X},{KeptButton.AbsolutePosition.Y}`)
+Kept:Destroy()
+local Ignoring, IgnoringButton = Make(true)
+Drag({ 360, 202 }, { 390, 222 })
+table.insert(Log, `AbsolutePosition {IgnoringButton.AbsolutePosition.X},{IgnoringButton.AbsolutePosition.Y}`)
+local Joined = table.concat(Log, ",")
+assert(Joined == "DragStart 360,260,InputBegan 360,260,DragContinue 390,280,DragEnd 390,280,AbsolutePosition 300,200,"
+	.. "DragStart 360,202,InputBegan 360,144,DragContinue 390,222,DragEnd 390,222,AbsolutePosition 300,142", Joined)
+"##,
+        );
+    }
+}
+
 /// A touch device (a 0.747 touch client, touches injected with VirtualInputManager:SendTouchEvent): the
 /// finger hovers only while it is down, its Touch input is both the hover and the press input, TouchStarted /
 /// TouchMoved / TouchEnded follow InputBegan / InputChanged / InputEnded, a release fires MouseButton1Up, Activated,

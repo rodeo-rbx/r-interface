@@ -52,6 +52,9 @@ pub struct Active {
     home: (Option<InstanceId>, InstanceId),
     /// Where the mouse last dragged it
     last: (f64, f64),
+    /// Where the canvas of the ScreenGui it lays out in starts on the screen, when the drag began: a UIDragDetector reports
+    /// the pointer from there ([`at`])
+    origin: (f64, f64),
 }
 
 fn udim2_of(value: Option<Value>) -> dom::UDim2 {
@@ -156,7 +159,7 @@ fn draggable(cx: &Cx, id: InstanceId) -> bool {
 fn begin(cx: &Cx, id: InstanceId, x: f64, y: f64) {
     let start = cx.get(id, cx.i.n.Position);
     let start_position = udim2_of(start.clone());
-    cx.i.drag.borrow_mut().push(Active { target: id, detector: None, start_x: x, start_y: y, start_position, start_rotation: 0.0, start_box: Space::NONE, contained: false, home: home(cx, id), last: (x, y) });
+    cx.i.drag.borrow_mut().push(Active { target: id, detector: None, start_x: x, start_y: y, start_position, start_rotation: 0.0, start_box: Space::NONE, contained: false, home: home(cx, id), last: (x, y), origin: (0.0, 0.0) });
     cx.fire(id, cx.i.n.DragBegin, vec![start.unwrap_or(Value::Nil)]);
 }
 
@@ -168,14 +171,36 @@ pub(crate) fn press(cx: &Cx, id: InstanceId, x: f64, y: f64) {
     }
 }
 
+/// Where the canvas of the ScreenGui `id` lays out in starts on the screen (the input layer's points): its laid-out rect's
+/// corner, (0, 0) for an object in no ScreenGui
+fn canvas_origin(cx: &Cx, id: InstanceId) -> (f64, f64) {
+    let root = cx.i.find_root(&cx.engine.state.borrow(), id);
+    if !cx.is(root, cx.i.c.ScreenGui) {
+        return (0.0, 0.0);
+    }
+    cx.record(root, |r| (r.x, r.y)).unwrap_or((0.0, 0.0))
+}
+
+/// A UIDragDetector's DragStart, DragContinue and DragEnd point, and the point its drag style function is given: the screen
+/// point (x, y) from the corner of the canvas of the ScreenGui its object lays out in. Measured, Studio 0.748, a playing
+/// client with Roblox's top bar (58), presses sent with UserInputService:CreateVirtualInput: in a ScreenGui that keeps the
+/// bar's inset (IgnoreGuiInset false, CoreUISafeInsets) a press at screen (360, 318) is DragStart (360, 260), as its
+/// InputObject.Position; in one that ignores it, (360, 202) is DragStart (360, 202), where InputObject.Position reads
+/// (360, 144). The canvas's left edge is taken off alike, which no measurement has moved yet (TopbarSafeInsets, None past a
+/// phone's cutout, a device's own safe area); the style function's point was not measured and is taken as the events' are.
+fn at(active: &Active, x: f64, y: f64) -> Value {
+    vector2(x - active.origin.0, y - active.origin.1)
+}
+
 /// The press's sink has a UIDragDetector: its drag begins. False without one
 pub(crate) fn start(cx: &Cx, id: InstanceId, x: f64, y: f64) -> bool {
     let Some(detector) = first_detector(cx, id).filter(|_| !cx.engine.options.edit_mode()) else { return false };
     let start_position = udim2_of(cx.get(id, cx.i.n.Position));
     let start_rotation = cx.number(id, cx.i.n.Rotation).unwrap_or(0.0);
     let start_box = Space::of(cx, id).unwrap_or(Space::NONE);
-    *cx.i.detecting.borrow_mut() = Some(Active { target: id, detector: Some(detector), start_x: x, start_y: y, start_position, start_rotation, start_box, contained: false, home: home(cx, id), last: (x, y) });
-    cx.fire(detector, cx.i.n.DragStart, vec![vector2(x, y)]);
+    let active = Active { target: id, detector: Some(detector), start_x: x, start_y: y, start_position, start_rotation, start_box, contained: false, home: home(cx, id), last: (x, y), origin: canvas_origin(cx, id) };
+    *cx.i.detecting.borrow_mut() = Some(active);
+    cx.fire(detector, cx.i.n.DragStart, vec![at(&active, x, y)]);
     true
 }
 
@@ -220,7 +245,7 @@ pub(crate) fn settle(cx: &Cx, x: f64, y: f64) {
         return;
     }
     *cx.i.detecting.borrow_mut() = None;
-    cx.fire(detector, n.DragEnd, vec![vector2(x, y)]);
+    cx.fire(detector, n.DragEnd, vec![at(&active, x, y)]);
 }
 
 /// `motion` kept inside the BoundingUI's box: the object as a whole (BoundingBehavior EntireObject; an axis it is longer on is left
@@ -358,7 +383,7 @@ fn proposed(cx: &Cx, active: &Active, detector: InstanceId, spaces: &Spaces, x: 
         }
         _ => {
             let Some(function) = cx.i.drag_functions.borrow().get(&detector).and_then(|f| f.style.clone()) else { return Ok(None) };
-            let place = cx.to_lua(&vector2(x, y))?;
+            let place = cx.to_lua(&at(active, x, y))?;
             called(cx, &function, LuaMultiValue::from_iter([place]))?.and_then(|results| returned(cx, active, detector, spaces, &results, Motion::default()))
         }
     })
@@ -488,7 +513,7 @@ fn detect_move(cx: &Cx, x: f64, y: f64) -> LuaResult<()> {
     let n = &cx.i.n;
     let spaces = Spaces::of(cx, active.target, detector);
     let Some(mut motion) = proposed(cx, &active, detector, &spaces, x, y)? else {
-        cx.fire(detector, n.DragContinue, vec![vector2(x, y)]);
+        cx.fire(detector, n.DragContinue, vec![at(&active, x, y)]);
         return Ok(());
     };
 
@@ -549,7 +574,7 @@ fn detect_move(cx: &Cx, x: f64, y: f64) -> LuaResult<()> {
             set_position(cx, active.target, scale.0, offset.0 + dx, scale.1, offset.1 + dy)?;
         }
     }
-    cx.fire(detector, n.DragContinue, vec![vector2(x, y)]);
+    cx.fire(detector, n.DragContinue, vec![at(&active, x, y)]);
     Ok(())
 }
 
@@ -566,8 +591,8 @@ pub(crate) fn release(cx: &Cx, x: f64, y: f64) -> Vec<InstanceId> {
 pub(crate) fn release_detected(cx: &Cx, heard: bool, x: f64, y: f64) {
     let detected = cx.i.detecting.borrow_mut().take();
     cx.i.drag_dropped.set(detected.is_some());
-    if let Some(detector) = detected.and_then(|active| active.detector).filter(|_| heard) {
-        cx.fire(detector, cx.i.n.DragEnd, vec![vector2(x, y)]);
+    if let Some((active, detector)) = detected.and_then(|active| Some((active, active.detector?))).filter(|_| heard) {
+        cx.fire(detector, cx.i.n.DragEnd, vec![at(&active, x, y)]);
     }
 }
 
